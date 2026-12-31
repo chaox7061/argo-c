@@ -28,10 +28,11 @@ void cb_set_text_list(CapBuilder *b, size_t ptr_word, const char *const *items, 
 /* Serializes to a freshly malloc'd buffer (segment table + words). */
 uint8_t *cb_finish(CapBuilder *b, size_t *out_len);
 
-/* Total framed length if the header is complete, else 0.
- * Fixes the Rust PoC's even-segment-count header miscalculation and
- * adds the segment-count cap that Reader::parse already had. */
-size_t capnp_framed_len(const uint8_t *buf, size_t len);
+/* Framed message length: 1 = complete header (*out = total length),
+ * 0 = need more bytes, -1 = invalid (too many segments / overflow).
+ * The three states must stay distinct: treating "invalid" as "wait for
+ * more" lets a peer grow the control buffer without bound. */
+int capnp_framed_len(const uint8_t *buf, size_t len, size_t *out);
 
 #define CAPNP_MAX_SEGS 64
 

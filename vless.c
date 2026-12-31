@@ -30,6 +30,7 @@ uint8_t *ws_frame(uint8_t opcode, const uint8_t *payload, size_t len,
                   size_t *out_len) {
     size_t head = len < 126 ? 2 : (len <= 0xffff ? 4 : 10);
     uint8_t *out = malloc(head + len);
+    if (!out) return NULL;
     size_t n = 0;
     out[n++] = 0x80 | opcode;
     if (len < 126) {
@@ -59,17 +60,28 @@ void buf_free(ByteBuf *b) {
 
 int buf_push(ByteBuf *b, uint8_t byte) {
     if (b->len == b->cap) {
-        b->cap = b->cap ? b->cap * 2 : 64;
-        b->data = realloc(b->data, b->cap);
-        if (!b->data) return -1;
+        size_t ncap = b->cap ? b->cap * 2 : 64;
+        uint8_t *nd = realloc(b->data, ncap);
+        if (!nd) return -1; /* old buffer and cap stay valid */
+        b->data = nd;
+        b->cap = ncap;
     }
     b->data[b->len++] = byte;
     return 0;
 }
 
 int buf_append(ByteBuf *b, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++)
-        if (buf_push(b, data[i]) != 0) return -1;
+    if (len == 0) return 0;
+    if (b->len + len > b->cap) {
+        size_t ncap = b->cap ? b->cap : 64;
+        while (ncap < b->len + len) ncap *= 2;
+        uint8_t *nd = realloc(b->data, ncap);
+        if (!nd) return -1;
+        b->data = nd;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
     return 0;
 }
 

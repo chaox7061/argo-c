@@ -1,5 +1,6 @@
 #include "capnp.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,6 +37,7 @@ void cb_init(CapBuilder *b) {
     b->cap = 16;
     b->len = 1; /* word 0 reserved for root pointer */
     b->words = calloc(b->cap, sizeof(uint64_t));
+    if (!b->words) { fprintf(stderr, "oom\n"); exit(1); }
 }
 
 void cb_free(CapBuilder *b) {
@@ -47,7 +49,9 @@ void cb_free(CapBuilder *b) {
 static size_t alloc(CapBuilder *b, size_t n) {
     if (b->len + n > b->cap) {
         while (b->len + n > b->cap) b->cap *= 2;
-        b->words = realloc(b->words, b->cap * sizeof(uint64_t));
+        uint64_t *nw = realloc(b->words, b->cap * sizeof(uint64_t));
+        if (!nw) { fprintf(stderr, "oom\n"); exit(1); }
+        b->words = nw;
         memset(b->words + b->len, 0, (b->cap - b->len) * sizeof(uint64_t));
     }
     size_t at = b->len;
@@ -127,6 +131,7 @@ void cb_set_data(CapBuilder *b, size_t ptr_word, const uint8_t *data, size_t len
 void cb_set_text(CapBuilder *b, size_t ptr_word, const char *text) {
     size_t len = strlen(text) + 1; /* trailing NUL */
     uint8_t *v = malloc(len);
+    if (!v) { fprintf(stderr, "oom\n"); exit(1); }
     memcpy(v, text, len);
     cb_set_data(b, ptr_word, v, len);
     free(v);
@@ -142,6 +147,7 @@ void cb_set_text_list(CapBuilder *b, size_t ptr_word, const char *const *items, 
 uint8_t *cb_finish(CapBuilder *b, size_t *out_len) {
     size_t total = 8 + b->len * 8;
     uint8_t *out = malloc(total);
+    if (!out) return NULL;
     wr32le(out, 0);                    /* segment count - 1 = 0 */
     wr32le(out + 4, (uint32_t)b->len); /* segment 0 size in words */
     for (size_t i = 0; i < b->len; i++) {
@@ -153,10 +159,10 @@ uint8_t *cb_finish(CapBuilder *b, size_t *out_len) {
     return out;
 }
 
-size_t capnp_framed_len(const uint8_t *buf, size_t len) {
+int capnp_framed_len(const uint8_t *buf, size_t len, size_t *out) {
     if (len < 4) return 0;
     size_t segs = (size_t)rd32le(buf) + 1;
-    if (segs > CAPNP_MAX_SEGS) return 0;
+    if (segs > CAPNP_MAX_SEGS) return -1;
     if (len < 4 + segs * 4) return 0;
     /* header words = ceil((segs + 1) / 2); table is 4 + 4*segs bytes
      * padded to an 8-byte multiple. */
@@ -164,11 +170,12 @@ size_t capnp_framed_len(const uint8_t *buf, size_t len) {
     size_t total_words = 0;
     for (size_t i = 0; i < segs; i++) {
         uint32_t w = rd32le(buf + 4 + i * 4);
-        if (total_words > (SIZE_MAX - w)) return 0;
+        if (total_words > (SIZE_MAX - w)) return -1;
         total_words += w;
     }
-    if (total_words > (SIZE_MAX - header) / 8) return 0;
-    return header + total_words * 8;
+    if (total_words > (SIZE_MAX - header) / 8) return -1;
+    *out = header + total_words * 8;
+    return 1;
 }
 
 int cr_parse(CapReader *r, const uint8_t *buf, size_t len) {
@@ -197,7 +204,10 @@ static int rd_word(CapReader *r, size_t seg, size_t idx, uint64_t *out) {
     return 0;
 }
 
-static int struct_at(CapReader *r, size_t seg, size_t word_idx, StructRef *out) {
+#define CAPNP_MAX_FAR_DEPTH 8
+static int struct_at_depth(CapReader *r, size_t seg, size_t word_idx,
+                           StructRef *out, int depth) {
+    if (depth > CAPNP_MAX_FAR_DEPTH) return -1; /* far-pointer cycle */
     uint64_t w;
     if (rd_word(r, seg, word_idx, &w) != 0) return -1;
     if (w == 0) return -1;
@@ -225,11 +235,15 @@ static int struct_at(CapReader *r, size_t seg, size_t word_idx, StructRef *out) 
             out->ptrs = (size_t)((tag >> 48) & 0xffff);
             return 0;
         }
-        return struct_at(r, pad_seg, pad_word, out);
+        return struct_at_depth(r, pad_seg, pad_word, out, depth + 1);
     }
     default:
         return -1;
     }
+}
+
+static int struct_at(CapReader *r, size_t seg, size_t word_idx, StructRef *out) {
+    return struct_at_depth(r, seg, word_idx, out, 0);
 }
 
 int cr_root(CapReader *r, StructRef *out) {
@@ -320,6 +334,7 @@ int cr_ptr_text(CapReader *r, StructRef s, size_t idx, char **out) {
     if (rc <= 0) return rc;
     if (len > 0 && b[len - 1] == 0) len--;
     char *str = malloc(len + 1);
+    if (!str) return -1;
     memcpy(str, b, len);
     str[len] = 0;
     *out = str;

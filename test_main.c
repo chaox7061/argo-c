@@ -88,7 +88,7 @@ static void test_capnp_roundtrip_struct(void) {
     cb_set_data(&b, root + 2, data, 5);
     size_t msg_len;
     uint8_t *msg = cb_finish(&b, &msg_len);
-    CHECK(capnp_framed_len(msg, msg_len) == msg_len);
+    { size_t fl = 0; CHECK(capnp_framed_len(msg, msg_len, &fl) == 1 && fl == msg_len); }
     CapReader r;
     CHECK(cr_parse(&r, msg, msg_len) == 0);
     StructRef s;
@@ -133,14 +133,20 @@ static void test_capnp_nested_and_text_list(void) {
 
 static void test_capnp_framed_len_partial(void) {
     uint8_t short_buf[2] = {0, 0};
-    CHECK(capnp_framed_len(short_buf, 2) == 0);
+    size_t fl = 0;
+    CHECK(capnp_framed_len(short_buf, 2, &fl) == 0);
+    /* invalid segment count is an error, not "wait for more" */
+    uint8_t bad[8] = {64, 0, 0, 0, 1, 0, 0, 0}; /* 65 segments */
+    CHECK(capnp_framed_len(bad, sizeof bad, &fl) == -1);
+    uint8_t huge[8] = {0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0};
+    CHECK(capnp_framed_len(huge, sizeof huge, &fl) == -1);
     CapBuilder b;
     cb_init(&b);
     size_t root = cb_struct(&b, 1, 0);
     cb_set_root(&b, root, 1, 0);
     size_t msg_len;
     uint8_t *msg = cb_finish(&b, &msg_len);
-    CHECK(capnp_framed_len(msg, 8) == msg_len);
+    CHECK(capnp_framed_len(msg, 8, &fl) == 1 && fl == msg_len);
     free(msg);
     cb_free(&b);
 }
@@ -165,7 +171,7 @@ static void test_rpc_register_call_layout(void) {
     opts.origin_local_ip_len = 4;
     size_t msg_len;
     uint8_t *msg = rpc_register_call_message(1, &cred, &opts, &msg_len);
-    CHECK(capnp_framed_len(msg, msg_len) == msg_len);
+    { size_t fl = 0; CHECK(capnp_framed_len(msg, msg_len, &fl) == 1 && fl == msg_len); }
     CapReader r;
     CHECK(cr_parse(&r, msg, msg_len) == 0);
     StructRef root, call, target, payload, params, auth, options, client;
@@ -424,12 +430,26 @@ static void test_xhttp_path(void) {
     CHECK(xhttp_normalize_path("/") == NULL);
 }
 
+
+static void test_capnp_far_pointer_cycle(void) {
+    /* 1 segment, 1 word: root is a far pointer to itself. */
+    uint8_t msg[16] = {0};
+    msg[4] = 1; /* seg0 = 1 word */
+    /* far ptr: type 2, two_word=0, offset 0, segment 0 */
+    msg[8] = 2;
+    CapReader r;
+    CHECK(cr_parse(&r, msg, sizeof msg) == 0);
+    StructRef s;
+    CHECK(cr_root(&r, &s) != 0); /* depth cap, no stack overflow */
+}
+
 int main(void) {
     test_b64_roundtrip();
     test_token_parse();
     test_capnp_roundtrip_struct();
     test_capnp_nested_and_text_list();
     test_capnp_framed_len_partial();
+    test_capnp_far_pointer_cycle();
     test_rpc_register_call_layout();
     test_rpc_parse_return_connected();
     test_rpc_bootstrap_and_finish();

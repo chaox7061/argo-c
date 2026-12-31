@@ -16,6 +16,7 @@ uint8_t *dns_build_query(uint16_t id, const char *name, uint16_t qtype,
                          size_t *out_len) {
     size_t cap = strlen(name) + 18;
     uint8_t *out = malloc(cap);
+    if (!out) return NULL;
     size_t n = 0;
     wr16(out + n, id); n += 2;
     wr16(out + n, 0x0100); n += 2; /* RD */
@@ -48,6 +49,7 @@ static int read_name(const uint8_t *msg, size_t len, size_t at,
                      char **name, size_t *next) {
     size_t cap = 256;
     char *buf = malloc(cap);
+    if (!buf) return -1;
     size_t o = 0;
     int jumped = 0;
     size_t next_at = at;
@@ -71,7 +73,9 @@ static int read_name(const uint8_t *msg, size_t len, size_t at,
         if (at + 1 + l > len) { free(buf); return -1; }
         if (o + l + 2 > cap) {
             cap *= 2;
-            buf = realloc(buf, cap);
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); return -1; }
+            buf = nb;
         }
         if (o > 0) buf[o++] = '.';
         memcpy(buf + o, msg + at + 1, l);

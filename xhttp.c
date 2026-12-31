@@ -9,7 +9,8 @@ void guard_init(UploadGuard *g, UploadBudget *b) {
 }
 
 int guard_grow(UploadGuard *g, size_t n) {
-    if (g->budget->used + n > g->budget->limit) return 0;
+    if (n > g->budget->limit || g->budget->used > g->budget->limit - n)
+        return 0;
     g->budget->used += n;
     g->bytes += n;
     return 1;
@@ -60,9 +61,16 @@ int reorder_push(Reorder *r, Packet p, ByteBuf *out,
             r->pending[existing] = p;
         } else {
             if (r->pending_len == r->pending_cap) {
-                r->pending_cap = r->pending_cap ? r->pending_cap * 2 : 8;
-                r->pending = realloc(r->pending, r->pending_cap * sizeof(Packet));
-                if (!r->pending) return -1;
+                size_t ncap = r->pending_cap ? r->pending_cap * 2 : 8;
+                Packet *np = realloc(r->pending, ncap * sizeof(Packet));
+                if (!np) {
+                    /* keep old array; drop the incoming packet cleanly */
+                    free(p.data);
+                    guard_release(&p.guard);
+                    return -1;
+                }
+                r->pending = np;
+                r->pending_cap = ncap;
             }
             r->pending[r->pending_len++] = p;
         }
@@ -96,6 +104,7 @@ char *xhttp_normalize_path(const char *p) {
     while (len > 0 && p[len - 1] == '/') len--;
     if (len == 0) return NULL;
     char *out = malloc(len + 3);
+    if (!out) return NULL;
     out[0] = '/';
     memcpy(out + 1, p, len);
     out[1 + len] = '/';

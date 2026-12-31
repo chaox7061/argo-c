@@ -1,10 +1,12 @@
-# argo-c — argo-rust 的纯 C 可行性验证
+# argo-c — argo-rust 的纯 C 版
 
 将 [chaox7061/argo-rust](https://github.com/chaox7061/argo-rust) v1.4 的核心协议逻辑
 移植到纯 C11，并与 Rust 原实现做字节级差异测试。
 
-**这不是完整客户端**：网络层（TLS + HTTP/2 角色反转、异步事件循环）未移植，
-实际使用需要 nghttp2 + OpenSSL/mbedTLS 替代，并接入事件循环。
+完整客户端：网络层在 `main.c`（单线程 poll 事件循环 + mbedTLS + nghttp2，
+HTTP/2 服务端角色反转、HA 多连接、重连退避、SIGTERM 注销、内置 VLESS
+WS/XHTTP packet-up + 16MB 全局上传预算），功能对齐 argo-rust v1.5。
+静态 musl 二进制 amd64 约 587KB / arm64 约 670KB，hk01 空闲 RSS 约 512KB。
 
 ## 模块
 
@@ -17,6 +19,8 @@
 | `sha1.c` | (ring SHA1) | 手写 SHA1，用于 WebSocket accept |
 | `vless.c` | `src/vless.rs` | WS 帧编解码、VLESS 头解析（纯逻辑部分） |
 | `xhttp.c` | `src/xhttp.rs` | 乱序重排、上传预算守卫（显式 release 代替 RAII） |
+| `main.c` | `src/main.rs` + serve 层 | TLS/h2/事件循环/HA/重连/VLESS WS+XHTTP serve |
+| `ca_certs.h` | `assets/ca*.der` | Cloudflare Origin CA 证书（内嵌） |
 
 `test_main.c` 是移植自 Rust 单元测试的测试向量，`dump.c` 用于差异测试的消息导出。
 
@@ -43,4 +47,5 @@
 ```
 make          # 构建 run_tests 和 dump
 make test     # 运行测试
+./scripts/build.sh  # 静态 musl 构建（下载 mbedTLS+nghttp2，校验 sha256）
 ```
