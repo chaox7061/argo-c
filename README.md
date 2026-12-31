@@ -1,0 +1,46 @@
+# argo-c — argo-rust 的纯 C 可行性验证
+
+将 [chaox7061/argo-rust](https://github.com/chaox7061/argo-rust) v1.4 的核心协议逻辑
+移植到纯 C11，并与 Rust 原实现做字节级差异测试。
+
+**这不是完整客户端**：网络层（TLS + HTTP/2 角色反转、异步事件循环）未移植，
+实际使用需要 nghttp2 + OpenSSL/mbedTLS 替代，并接入事件循环。
+
+## 模块
+
+| 文件 | 对应 Rust 模块 | 内容 |
+|---|---|---|
+| `token.c` | `src/token.rs` | base64、JSON 字段提取、token/UUID 解析 |
+| `capnp.c` | `src/capnp.rs` | Cap'n Proto 单段构造器 + 多段读器 |
+| `rpc.c` | `src/rpc.rs` | Bootstrap/Call/Register/Finish 消息、Return 解析 |
+| `dns.c` | `src/dns.rs` | DNS SRV 查询构造与应答解析 |
+| `sha1.c` | (ring SHA1) | 手写 SHA1，用于 WebSocket accept |
+| `vless.c` | `src/vless.rs` | WS 帧编解码、VLESS 头解析（纯逻辑部分） |
+| `xhttp.c` | `src/xhttp.rs` | 乱序重排、上传预算守卫（显式 release 代替 RAII） |
+
+`test_main.c` 是移植自 Rust 单元测试的测试向量，`dump.c` 用于差异测试的消息导出。
+
+## 验证结果
+
+- `make test`：118 项检查全部通过，测试向量与 Rust 单元测试一致
+  （RFC 6455 accept 向量、RFC 6455 masking 示例、DNS 合成应答包等）
+- 差异测试：`dump` 与 Rust 原实现对同一固定输入输出的
+  bootstrap / register / unregister / finish 四条消息**逐字节相同**
+- ASan + UBSan：无内存错误、无未定义行为
+- gcc 14 `-Wall -Wextra`：零警告
+
+## 与 Rust 版的几处有意差异
+
+1. `capnp_framed_len` / `cr_parse` 的分段表头长度采用 `((segs + 2) / 2) * 8`
+   （正确值），修复了 Rust 版偶数 segment 数下少算 8 字节的问题；
+   并为 `capnp_framed_len` 加了 segment 数上限。
+2. `random_uuid` 失败返回错误，而不是静默生成全零 UUID。
+3. `UploadGuard` 的 RAII 改为显式 `guard_release()`——C 中没有析构函数，
+   调用方必须保证每个分支都 release。
+
+## 构建
+
+```
+make          # 构建 run_tests 和 dump
+make test     # 运行测试
+```
