@@ -1,7 +1,11 @@
 #include "xhttp.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Budget counter is shared by all session workers. */
+static pthread_mutex_t g_budget_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void guard_init(UploadGuard *g, UploadBudget *b) {
     g->budget = b;
@@ -9,17 +13,24 @@ void guard_init(UploadGuard *g, UploadBudget *b) {
 }
 
 int guard_grow(UploadGuard *g, size_t n) {
-    if (g->budget->used + n > g->budget->limit) return 0;
+    pthread_mutex_lock(&g_budget_mutex);
+    if (g->budget->used + n > g->budget->limit) {
+        pthread_mutex_unlock(&g_budget_mutex);
+        return 0;
+    }
     g->budget->used += n;
     g->bytes += n;
+    pthread_mutex_unlock(&g_budget_mutex);
     return 1;
 }
 
 void guard_release(UploadGuard *g) {
+    pthread_mutex_lock(&g_budget_mutex);
     if (g->bytes > 0) {
         g->budget->used -= g->bytes;
         g->bytes = 0;
     }
+    pthread_mutex_unlock(&g_budget_mutex);
 }
 
 void reorder_init(Reorder *r) {

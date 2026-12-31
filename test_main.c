@@ -1,4 +1,5 @@
 /* Ports of the Rust PoC's unit tests, using the same vectors. */
+#include "client.h"
 #include "capnp.h"
 #include "dns.h"
 #include "rpc.h"
@@ -10,6 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* globals normally provided by main.c */
+Args g_args;
+SSL_CTX *g_tls_ctx = NULL;
+volatile sig_atomic_t g_stop = 0;
 
 static int checks = 0, failures = 0;
 #define CHECK(cond) do { \
