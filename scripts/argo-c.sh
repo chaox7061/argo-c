@@ -9,7 +9,7 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
-curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-c/v1.3/bin/argo-c-$ARCH" -o /usr/local/bin/argo-c.new
+curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-c/v1.4/bin/argo-c-$ARCH" -o /usr/local/bin/argo-c.new
 chmod +x /usr/local/bin/argo-c.new
 mv /usr/local/bin/argo-c.new /usr/local/bin/argo-c
 umask 077
@@ -47,7 +47,8 @@ RestartSec=10
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now argo-c
+  systemctl enable argo-c
+  systemctl restart argo-c
 else
   echo "no OpenRC/systemd found; binary at /usr/local/bin/argo-c"
   exit 1

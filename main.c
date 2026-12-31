@@ -36,6 +36,7 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <nghttp2/nghttp2.h>
+#include <psa/crypto.h>
 
 #define H2_EDGE_SNI "h2.cftunnel.com"
 #define HDR_UPGRADE "cf-cloudflared-proxy-connection-upgrade"
@@ -190,6 +191,7 @@ static mbedtls_ssl_config g_ssl_conf;
 static const char *g_alpn[] = {"h2", NULL};
 
 static int tls_init(void) {
+    if (psa_crypto_init() != PSA_SUCCESS) return -1; /* TLS 1.3 */
     mbedtls_entropy_init(&g_entropy);
     mbedtls_ctr_drbg_init(&g_drbg);
     if (mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
@@ -249,6 +251,7 @@ struct Stream {
     int target_connecting;
     Queue to_target;
     int target_write_shutdown;
+    size_t unacked; /* h2 stream window held until target drains */
     /* ws */
     WsDecoder ws_dec;
     Queue plain;
@@ -314,6 +317,7 @@ struct Edge {
     char close_why[192];
     double close_delay;
     int close_fatal;
+    size_t tls_pending; /* ssl_write retry must reuse same length */
     char local_ip[16];
     size_t local_ip_len;
     struct sockaddr_storage addr;
@@ -940,6 +944,7 @@ static void stream_data(Stream *s, const uint8_t *data, size_t len) {
         size_t nc = 0;
         if (ws_decode(&s->ws_dec, data, len, &out, controls, &nc) != 0) {
             buf_free(&out);
+            for (size_t i = 0; i < nc; i++) free(controls[i].payload);
             stream_close(s);
             break;
         }
@@ -947,6 +952,7 @@ static void stream_data(Stream *s, const uint8_t *data, size_t len) {
             q_push(s->ws_handshaked ? &s->to_target : &s->plain,
                    out.data, out.len) != 0) {
             buf_free(&out);
+            for (size_t i = 0; i < nc; i++) free(controls[i].payload);
             stream_close(s);
             break;
         }
@@ -1067,13 +1073,12 @@ static void stream_end_input(Stream *s) {
         break;
     }
     case SK_WS:
-        if (s->target_fd >= 0 && !s->target_write_shutdown) {
-            shutdown(s->target_fd, SHUT_WR);
-            s->target_write_shutdown = 1;
-        }
-        break;
     case SK_FORWARD:
-        if (s->target_fd >= 0 && !s->target_write_shutdown) {
+        /* only half-close once queued uplink is flushed; otherwise
+         * target sees EOF before the data (stream_target_writable
+         * retries after draining) */
+        if (s->target_fd >= 0 && !s->target_write_shutdown &&
+            !s->target_connecting && q_len(&s->to_target) == 0) {
             shutdown(s->target_fd, SHUT_WR);
             s->target_write_shutdown = 1;
         }
@@ -1083,6 +1088,16 @@ static void stream_end_input(Stream *s) {
         break;
     default:
         break;
+    }
+}
+
+/* Return stream window only once target took the data: real
+ * backpressure for WS/FORWARD instead of unbounded to_target. */
+static void stream_ack(Stream *s) {
+    if (s->unacked && s->edge->h2 && !s->edge->close_pending &&
+        q_len(&s->to_target) == 0) {
+        nghttp2_session_consume_stream(s->edge->h2, s->id, s->unacked);
+        s->unacked = 0;
     }
 }
 
@@ -1155,8 +1170,16 @@ static int cb_data_chunk(nghttp2_session *session, uint8_t flags,
     (void)flags;
     Edge *e = user_data;
     Stream *s = nghttp2_session_get_stream_user_data(session, stream_id);
-    if (s && !e->close_pending) stream_data(s, data, len);
-    nghttp2_session_consume(session, stream_id, len);
+    nghttp2_session_consume_connection(session, len);
+    if (s && !e->close_pending &&
+        (s->kind == SK_WS || s->kind == SK_FORWARD)) {
+        s->unacked += len;
+        stream_data(s, data, len);
+        stream_ack(s);
+    } else {
+        if (s && !e->close_pending) stream_data(s, data, len);
+        nghttp2_session_consume_stream(session, stream_id, len);
+    }
     return 0;
 }
 static int cb_stream_close(nghttp2_session *session, int32_t stream_id,
@@ -1326,6 +1349,7 @@ static void edge_teardown(Edge *e) {
     e->control = NULL;
     e->registered = 0;
     e->ping_outstanding = 0;
+    e->tls_pending = 0;
 }
 
 /* Mark the edge for closing. Safe to call from nghttp2 callbacks:
@@ -1358,6 +1382,11 @@ static void edge_close_now(Edge *e) {
         return;
     }
     if (was_registered) e->failures = 0;
+    else if (e->failures >= 8 && g_n_edge_addrs) {
+        /* cached edge addresses may be stale; force re-discovery */
+        g_n_edge_addrs = 0;
+        e->failures = 0;
+    }
     double delay = 1.0 * (1 << (e->failures > 6 ? 6 : e->failures));
     if (delay > 60) delay = 60;
     if (delay < min_delay) delay = min_delay;
@@ -1468,21 +1497,33 @@ static void edge_h2_begin(Edge *e) {
 static void edge_flush(Edge *e) {
     if (!e->h2 || e->close_pending) return;
     for (;;) {
-        const uint8_t *data = NULL;
-        nghttp2_ssize n = nghttp2_session_mem_send(e->h2, &data);
-        if (n < 0) { edge_close(e, "h2 send error", 0, 0); return; }
-        if (n == 0) break;
-        if (q_push(&e->h2out, data, (size_t)n) != 0) {
-            /* nghttp2 output already consumed; losing it desyncs h2 */
-            edge_close(e, "h2 out buffer oom", 0, 0);
+        /* bounded: leave the rest inside nghttp2 while socket is slow */
+        while (q_len(&e->h2out) < 65536) {
+            const uint8_t *data = NULL;
+            nghttp2_ssize n = nghttp2_session_mem_send(e->h2, &data);
+            if (n < 0) { edge_close(e, "h2 send error", 0, 0); return; }
+            if (n == 0) break;
+            if (q_push(&e->h2out, data, (size_t)n) != 0) {
+                /* nghttp2 output already consumed; losing it desyncs h2 */
+                edge_close(e, "h2 out buffer oom", 0, 0);
+                return;
+            }
+            if (e->close_pending) return;
+        }
+        if (!q_len(&e->h2out)) return;
+        /* after WANT_*, mbedTLS requires retry with the same length,
+         * else it may report unsent bytes as sent */
+        size_t len = e->tls_pending ? e->tls_pending : q_len(&e->h2out);
+        int n = mbedtls_ssl_write(&e->ssl, q_data(&e->h2out), len);
+        if (n > 0) {
+            q_consume(&e->h2out, (size_t)n);
+            e->tls_pending = 0;
+            continue;
+        }
+        if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ) {
+            e->tls_pending = len;
             return;
         }
-    }
-    while (q_len(&e->h2out)) {
-        int n = mbedtls_ssl_write(&e->ssl, q_data(&e->h2out), q_len(&e->h2out));
-        if (n > 0) { q_consume(&e->h2out, (size_t)n); continue; }
-        if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ)
-            break;
         edge_close(e, "tls write failed", 0, 0);
         return;
     }
@@ -1595,7 +1636,9 @@ static void stream_target_writable(Stream *s) {
         stream_close(s);
         return;
     }
-    if (s->input_ended && !s->target_write_shutdown && s->kind == SK_FORWARD) {
+    stream_ack(s);
+    if (s->input_ended && !s->target_write_shutdown &&
+        (s->kind == SK_WS || s->kind == SK_FORWARD)) {
         shutdown(s->target_fd, SHUT_WR);
         s->target_write_shutdown = 1;
     }

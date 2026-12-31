@@ -6,7 +6,7 @@
 完整客户端：网络层在 `main.c`（单线程 poll 事件循环 + mbedTLS + nghttp2，
 HTTP/2 服务端角色反转、HA 多连接、重连退避、SIGTERM 注销、内置 VLESS
 WS/XHTTP packet-up + 16MB 全局上传预算），功能对齐 argo-rust v1.5。
-静态 musl 二进制 amd64 约 687KB / arm64 约 670KB，hk01 空闲 RSS 约 512KB。
+静态 musl 二进制 amd64 约 688KB / arm64 约 672KB，hk01 空闲 RSS 约 512KB。
 
 v1.1：修复连接关闭时回调内同步 teardown 的 UAF/double-free——edge_close
 改为只标记 close_pending，主循环在 nghttp2 mem_recv/mem_send 返回后统一
@@ -21,6 +21,13 @@ v1.2：XHTTP 上传预算 held 守卫合并（排空 >64 包不再少算）、se
 v1.3：借鉴外部审计版——XHTTP 重复 pending seq 首包优先（重传不得改写
 已接受字节）、pending 窗口满前置拒绝（只拒该 POST、next 仍可排空）、
 seq=UINT64_MAX 拒绝防 next++ 回绕、guard_grow 空指针/溢出检查。
+
+
+v1.4：借鉴外部审计版——mbedTLS ssl_write WANT_* 后同长度重试
+（tls_pending，防未加密字节被报已发送）、h2out 有界 64KB、WS/FORWARD
+流窗口背压（目标排空后才还窗口）、半关闭等上行排空、WS 控制帧错误
+路径泄漏修复、psa_crypto_init（TLS 1.3）、边缘地址连续失败后重新
+发现、安装脚本 systemctl 升级重启。
 
 ## 模块
 

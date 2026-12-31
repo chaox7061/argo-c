@@ -132,10 +132,11 @@ int ws_decode(WsDecoder *d, const uint8_t *data, size_t len, ByteBuf *out,
         }
         size_t n = d->remaining < (uint64_t)len ? (size_t)d->remaining : len;
         ByteBuf *dst = d->opcode >= 8 ? &d->control : out;
-        for (size_t i = 0; i < n; i++) {
-            if (buf_push(dst, data[i] ^ d->mask[d->pos & 3]) != 0) return -1;
-            d->pos = (d->pos + 1) & 3;
-        }
+        size_t start = dst->len;
+        if (buf_append(dst, data, n) != 0) return -1;
+        for (size_t i = 0; i < n; i++)
+            dst->data[start + i] ^= d->mask[(d->pos + i) & 3];
+        d->pos = (d->pos + n) & 3;
         data += n;
         len -= n;
         d->remaining -= n;
