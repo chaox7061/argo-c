@@ -44,11 +44,16 @@ void reorder_init(Reorder *r);
 void reorder_free(Reorder *r);
 
 /* Appends in-order data to `out`; guards of drained packets move to
- * `held` (capacity 64) and are released by the caller once `out` is
- * written. Duplicates drop their guard. Returns -1 when too many
- * out-of-order posts. */
+ * `held` (capacity 64, coalesced into one entry) and are released by
+ * the caller once `out` is written. Duplicates drop their guard.
+ * Returns -1 when too many out-of-order posts, -2 when seq is more
+ * than XHTTP_MAX_PENDING ahead of the next expected seq. */
 int reorder_push(Reorder *r, Packet p, ByteBuf *out,
                  UploadGuard *held, size_t *n_held);
+
+/* Strict seq parse: decimal digits only, no sign/space/empty/overflow.
+ * Returns 0 on success. */
+int xhttp_parse_seq(const char *s, uint64_t *out);
 
 /* "abc" -> "/abc/". Returns malloc'd path, or NULL if empty/root. */
 char *xhttp_normalize_path(const char *p);

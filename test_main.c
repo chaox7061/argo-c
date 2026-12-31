@@ -431,6 +431,74 @@ static void test_xhttp_path(void) {
 }
 
 
+static void test_xhttp_parse_seq(void) {
+    uint64_t v = 99;
+    CHECK(xhttp_parse_seq("0", &v) == 0 && v == 0);
+    CHECK(xhttp_parse_seq("007", &v) == 0 && v == 7);
+    CHECK(xhttp_parse_seq("18446744073709551615", &v) == 0 &&
+          v == UINT64_MAX);
+    CHECK(xhttp_parse_seq("", &v) != 0);
+    CHECK(xhttp_parse_seq("-1", &v) != 0);
+    CHECK(xhttp_parse_seq("+1", &v) != 0);
+    CHECK(xhttp_parse_seq(" 1", &v) != 0);
+    CHECK(xhttp_parse_seq("1 ", &v) != 0);
+    CHECK(xhttp_parse_seq("1/2", &v) != 0);
+    CHECK(xhttp_parse_seq("18446744073709551616", &v) != 0); /* overflow */
+    CHECK(xhttp_parse_seq(NULL, &v) != 0);
+}
+
+static void test_xhttp_seq_distance(void) {
+    UploadBudget budget = {0, 1024};
+    Reorder r;
+    reorder_init(&r);
+    ByteBuf out;
+    buf_init(&out);
+    UploadGuard held[64];
+    size_t nh = 0;
+    /* seq == next + MAX_PENDING is allowed, one further is not */
+    CHECK(reorder_push(&r, make_packet(&budget, XHTTP_MAX_PENDING,
+                                       (const uint8_t *)"x", 1),
+                       &out, held, &nh) == 0);
+    CHECK(reorder_push(&r, make_packet(&budget, XHTTP_MAX_PENDING + 1,
+                                       (const uint8_t *)"y", 1),
+                       &out, held, &nh) == -2);
+    CHECK(reorder_push(&r, make_packet(&budget, UINT64_MAX,
+                                       (const uint8_t *)"z", 1),
+                       &out, held, &nh) == -2);
+    CHECK(budget.used == 1); /* rejected packets released their guard */
+    reorder_free(&r);
+    CHECK(budget.used == 0);
+    buf_free(&out);
+}
+
+static void test_xhttp_held_coalesce(void) {
+    /* Drain >64 packets at once: budget must stay fully held until the
+     * caller releases, not drop to the 64-entry held capacity. */
+    UploadBudget budget = {0, 100000};
+    Reorder r;
+    reorder_init(&r);
+    ByteBuf out;
+    buf_init(&out);
+    UploadGuard held[64];
+    size_t nh = 0;
+    /* insert pending directly: the seq-distance limit (correctly)
+     * prevents building this state through reorder_push today, but
+     * the drain must not under-count if limits ever change */
+    r.pending = malloc(100 * sizeof(Packet));
+    r.pending_cap = 100;
+    for (uint64_t i = 1; i <= 100; i++)
+        r.pending[r.pending_len++] =
+            make_packet(&budget, i, (const uint8_t *)"x", 1);
+    CHECK(reorder_push(&r, make_packet(&budget, 0, (const uint8_t *)"x", 1),
+                       &out, held, &nh) == 0);
+    CHECK(out.len == 101);
+    CHECK(budget.used == 101);
+    for (size_t i = 0; i < nh; i++) guard_release(&held[i]);
+    CHECK(budget.used == 0);
+    reorder_free(&r);
+    buf_free(&out);
+}
+
 static void test_capnp_far_pointer_cycle(void) {
     /* 1 segment, 1 word: root is a far pointer to itself. */
     uint8_t msg[16] = {0};
@@ -461,6 +529,9 @@ int main(void) {
     test_xhttp_reorder_posts();
     test_xhttp_budget_cap_and_release();
     test_xhttp_path();
+    test_xhttp_parse_seq();
+    test_xhttp_seq_distance();
+    test_xhttp_held_coalesce();
     printf("checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }

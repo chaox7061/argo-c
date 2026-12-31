@@ -13,6 +13,11 @@ v1.1：修复连接关闭时回调内同步 teardown 的 UAF/double-free——ed
 teardown；假边缘 ASan 复现 RST 控制流 / 控制流坏 DATA / END_STREAM /
 GOAWAY 四条路径，修复后全部干净并自动重连。
 
+v1.2：XHTTP 上传预算 held 守卫合并（排空 >64 包不再少算）、seq 距离
+上限（>next+30 拒绝）与严格 seq 解析（拒空/符号/空格/溢出）、q_push
+返回值全检查（OOM 关流/关会话/关连接，不再静默丢数据）、IP 字面量
+目标跳过 getaddrinfo（域名仍同步解析）。
+
 ## 模块
 
 | 文件 | 对应 Rust 模块 | 内容 |

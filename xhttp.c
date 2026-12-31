@@ -50,8 +50,27 @@ static void pending_remove(Reorder *r, size_t i) {
     r->pending_len--;
 }
 
+int xhttp_parse_seq(const char *s, uint64_t *out) {
+    if (!s || !*s) return -1;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        unsigned d = (unsigned)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10) return -1;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return 0;
+}
+
 int reorder_push(Reorder *r, Packet p, ByteBuf *out,
                  UploadGuard *held, size_t *n_held) {
+    if (p.seq > r->next && p.seq - r->next > XHTTP_MAX_PENDING) {
+        /* seq too far ahead: session can never catch up in order */
+        free(p.data);
+        guard_release(&p.guard);
+        return -2; /* caller rejects this POST only, session survives */
+    }
     if (p.seq >= r->next) {
         size_t existing = find_pending(r, p.seq);
         if (existing != SIZE_MAX) {
@@ -79,6 +98,10 @@ int reorder_push(Reorder *r, Packet p, ByteBuf *out,
         free(p.data);
         guard_release(&p.guard);
     }
+    /* Coalesce drained guards into a single held entry: releasing any
+     * of them while `out` is still queued would under-count the budget
+     * (held capacity is 64, a drain can exceed it). */
+    size_t slot = SIZE_MAX;
     for (;;) {
         size_t i = find_pending(r, r->next);
         if (i == SIZE_MAX) break;
@@ -90,8 +113,17 @@ int reorder_push(Reorder *r, Packet p, ByteBuf *out,
             return -1;
         }
         free(q.data);
-        if (*n_held < 64) held[(*n_held)++] = q.guard;
-        else guard_release(&q.guard);
+        if (slot == SIZE_MAX) {
+            if (*n_held < 64) {
+                slot = (*n_held)++;
+                held[slot] = q.guard;
+            } else {
+                slot = 63;
+                held[slot].bytes += q.guard.bytes;
+            }
+        } else {
+            held[slot].bytes += q.guard.bytes;
+        }
         r->next++;
     }
     if (r->pending_len > XHTTP_MAX_PENDING) return -1;

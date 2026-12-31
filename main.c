@@ -273,8 +273,7 @@ struct XSession {
     Reorder reorder;
     Queue plain;       /* pre-handshake accumulated uplink */
     Queue to_target;
-    UploadGuard *held;
-    size_t n_held, cap_held;
+    UploadGuard held; /* coalesced guards of queued uplink */
     int target_fd;
     int target_connecting;
     int handshaked;
@@ -333,7 +332,7 @@ static void stream_close(Stream *s);
 static void xsession_close(XSession *xs);
 static int submit_response(Stream *s, int status, const char *meta,
                            char *serialized_headers);
-static void stream_queue_out(Stream *s, const void *data, size_t len);
+static int stream_queue_out(Stream *s, const void *data, size_t len);
 static void xsession_progress(XSession *xs);
 static int target_connect(const char *host, uint16_t port, int *fd_out);
 
@@ -365,21 +364,47 @@ static char *serialize_headers(HeaderPair *hs,
         char *bn = b64_encode_raw((const uint8_t *)name, strlen(name));
         char *bv = b64_encode_raw((const uint8_t *)hs[i].value, strlen(hs[i].value));
         if (!bn || !bv) { free(bn); free(bv); buf_free(&out); return NULL; }
-        if (out.len) buf_push(&out, ';');
-        buf_append(&out, (const uint8_t *)bn, strlen(bn));
-        buf_push(&out, ':');
-        buf_append(&out, (const uint8_t *)bv, strlen(bv));
+        int ok = (!out.len || buf_push(&out, ';') == 0) &&
+                 buf_append(&out, (const uint8_t *)bn, strlen(bn)) == 0 &&
+                 buf_push(&out, ':') == 0 &&
+                 buf_append(&out, (const uint8_t *)bv, strlen(bv)) == 0;
         free(bn); free(bv);
+        if (!ok) { buf_free(&out); return NULL; }
     }
-    buf_push(&out, 0);
+    if (buf_push(&out, 0) != 0) { buf_free(&out); return NULL; }
     return (char *)out.data;
 }
 
-/* Nonblocking TCP connect to host:port (getaddrinfo is blocking; target
- * names are usually cached by the resolver path and this matches the
- * simplicity budget of a 1-core box). Returns 0 with *fd_out connecting
- * (or connected), -1 on immediate failure. */
+/* Nonblocking TCP connect to host:port. IP literals skip getaddrinfo;
+ * domain names still resolve synchronously (blocking the event loop
+ * for the resolver's duration) — async DNS would need a thread +
+ * cancellation/refcounting across stream/session teardown, which is
+ * out of proportion for this box; numeric targets are the fast path.
+ * Returns 0 with *fd_out connecting (or connected), -1 on failure. */
 static int target_connect(const char *host, uint16_t port, int *fd_out) {
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    memset(&ss, 0, sizeof ss);
+    struct sockaddr_in *sin = (void *)&ss;
+    struct sockaddr_in6 *sin6 = (void *)&ss;
+    if (inet_pton(AF_INET, host, &sin->sin_addr) == 1) {
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        slen = sizeof *sin;
+    } else if (inet_pton(AF_INET6, host, &sin6->sin6_addr) == 1) {
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        slen = sizeof *sin6;
+    }
+    if (slen) {
+        int fd = socket(ss.ss_family, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        set_nonblock(fd);
+        int rc = connect(fd, (struct sockaddr *)&ss, slen);
+        if (rc != 0 && errno != EINPROGRESS) { close(fd); return -1; }
+        *fd_out = fd;
+        return 0;
+    }
     char port_s[8];
     snprintf(port_s, sizeof port_s, "%u", port);
     struct addrinfo hints = {0}, *res = NULL, *ai;
@@ -486,12 +511,16 @@ static ssize_t data_read_cb(nghttp2_session *session, int32_t stream_id,
     return (ssize_t)n;
 }
 
-static void stream_queue_out(Stream *s, const void *data, size_t len) {
-    if (len) q_push(&s->out, data, len);
+static int stream_queue_out(Stream *s, const void *data, size_t len) {
+    if (len && q_push(&s->out, data, len) != 0) {
+        stream_close(s);
+        return -1;
+    }
     if (s->deferred && s->edge->h2) {
         s->deferred = 0;
         nghttp2_session_resume_data(s->edge->h2, s->id);
     }
+    return 0;
 }
 static void stream_out_eof(Stream *s) {
     s->out_eof = 1;
@@ -547,7 +576,9 @@ static XSession *xsession_open(const char *id) {
     xs = calloc(1, sizeof *xs);
     if (!xs) return NULL;
     xs->id = strdup(id);
+    if (!xs->id) { free(xs); return NULL; }
     reorder_init(&xs->reorder);
+    guard_init(&xs->held, &g_budget);
     q_init(&xs->plain); q_init(&xs->to_target);
     xs->target_fd = -1;
     xs->created = xs->last_active = now_s();
@@ -557,8 +588,7 @@ static XSession *xsession_open(const char *id) {
     return xs;
 }
 static void xsession_release_held(XSession *xs) {
-    for (size_t i = 0; i < xs->n_held; i++) guard_release(&xs->held[i]);
-    xs->n_held = 0;
+    guard_release(&xs->held);
 }
 static void xsession_close(XSession *xs) {
     if (xs->dead) return;
@@ -576,21 +606,12 @@ static void xsession_close(XSession *xs) {
     if (xs->target_fd >= 0) close(xs->target_fd);
     reorder_free(&xs->reorder);
     xsession_release_held(xs);
-    free(xs->held);
     q_free(&xs->plain); q_free(&xs->to_target);
     free(xs->id);
     free(xs);
 }
 static void xsession_hold(XSession *xs, UploadGuard *held, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        if (xs->n_held == xs->cap_held) {
-            size_t nc = xs->cap_held ? xs->cap_held * 2 : 16;
-            UploadGuard *nh = realloc(xs->held, nc * sizeof *nh);
-            if (!nh) { guard_release(&held[i]); continue; }
-            xs->held = nh; xs->cap_held = nc;
-        }
-        xs->held[xs->n_held++] = held[i];
-    }
+    for (size_t i = 0; i < n; i++) xs->held.bytes += held[i].bytes;
 }
 
 /* Try to parse VLESS header once GET claimed; connect target. */
@@ -609,10 +630,12 @@ static void xsession_progress(XSession *xs) {
     snprintf(xs->target_host, sizeof xs->target_host, "%s", req.host);
     xs->target_port = req.port;
     q_consume(&xs->plain, req.header_len);
-    if (q_len(&xs->plain)) {
-        q_push(&xs->to_target, q_data(&xs->plain), q_len(&xs->plain));
-        xs->plain.b.len = 0; xs->plain.off = 0;
+    if (q_len(&xs->plain) &&
+        q_push(&xs->to_target, q_data(&xs->plain), q_len(&xs->plain)) != 0) {
+        xsession_close(xs);
+        return;
     }
+    xs->plain.b.len = 0; xs->plain.off = 0;
     if (target_connect(xs->target_host, xs->target_port, &xs->target_fd) != 0) {
         xsession_close(xs);
         return;
@@ -638,10 +661,12 @@ static void ws_progress(Stream *s) {
     snprintf(s->target_host, sizeof s->target_host, "%s", req.host);
     s->target_port = req.port;
     q_consume(&s->plain, req.header_len);
-    if (q_len(&s->plain)) {
-        q_push(&s->to_target, q_data(&s->plain), q_len(&s->plain));
-        s->plain.b.len = 0; s->plain.off = 0;
+    if (q_len(&s->plain) &&
+        q_push(&s->to_target, q_data(&s->plain), q_len(&s->plain)) != 0) {
+        stream_close(s);
+        return;
     }
+    s->plain.b.len = 0; s->plain.off = 0;
     if (target_connect(s->target_host, s->target_port, &s->target_fd) != 0) {
         stream_close(s);
         return;
@@ -698,6 +723,7 @@ static void dispatch(Stream *s) {
     const char *path = s->path ? s->path : "/";
     /* path without query for matching */
     char pathbuf[1024];
+    if (strlen(path) >= sizeof pathbuf) { reject(s, 414); return; }
     snprintf(pathbuf, sizeof pathbuf, "%s", path);
     char *qmark = strchr(pathbuf, '?');
     if (qmark) *qmark = 0;
@@ -724,8 +750,9 @@ static void dispatch(Stream *s) {
                 uint8_t *early = NULL;
                 size_t elen = 0;
                 if (b64_decode(s->ws_protocol, &early, &elen) == 0) {
-                    q_push(&s->plain, early, elen);
+                    int ok = q_push(&s->plain, early, elen) == 0;
                     free(early);
+                    if (!ok) { stream_close(s); return; }
                 }
             }
             ws_progress(s);
@@ -763,19 +790,19 @@ static void dispatch(Stream *s) {
                 return;
             }
             if (seq_s && is_post) {
-                char *endp = NULL;
-                unsigned long long seq = strtoull(seq_s, &endp, 10);
-                if (!endp || *endp) { reject(s, 400); return; }
+                uint64_t seq;
+                if (xhttp_parse_seq(seq_s, &seq) != 0) { reject(s, 400); return; }
                 s->kind = SK_XPOST;
                 /* stash session id + seq in path/method fields reuse:
                  * keep id in authority slot (unused for xhttp) */
                 free(s->authority);
                 s->authority = strdup(idbuf);
+                if (!s->authority) { reject(s, 503); return; }
                 s->post_len = 0;
                 /* seq stored in deadline-free field: use target_port? no.
                  * Use a dedicated encoding in plain queue header. */
                 uint64_t seq64 = seq;
-                q_push(&s->plain, &seq64, 8);
+                if (q_push(&s->plain, &seq64, 8) != 0) { reject(s, 503); return; }
                 return;
             }
             reject(s, 404);
@@ -837,8 +864,9 @@ static void dispatch(Stream *s) {
             if (!has_ver) buf_append(&head, (const uint8_t *)"Sec-WebSocket-Version: 13\r\n", 27);
         }
         buf_append(&head, (const uint8_t *)"\r\n", 2);
-        q_push(&s->to_target, head.data, head.len);
+        int head_ok = q_push(&s->to_target, head.data, head.len) == 0;
         buf_free(&head);
+        if (!head_ok) stream_close(s);
         return;
     }
     s->kind = SK_ECHO;
@@ -846,7 +874,10 @@ static void dispatch(Stream *s) {
 
 /* ---------- inbound data routing ---------- */
 static void control_data(Stream *s, const uint8_t *data, size_t len) {
-    q_push(&s->in, data, len);
+    if (q_push(&s->in, data, len) != 0) {
+        edge_close(s->edge, "control buffer oom", 0, 0);
+        return;
+    }
     for (;;) {
         size_t flen = 0;
         int rc = capnp_framed_len(q_data(&s->in), q_len(&s->in), &flen);
@@ -901,7 +932,7 @@ static void stream_data(Stream *s, const uint8_t *data, size_t len) {
     case SK_CONFIG:
     case SK_ECHO:
         if (q_len(&s->in) + len > (4u << 20)) { stream_close(s); break; }
-        q_push(&s->in, data, len);
+        if (q_push(&s->in, data, len) != 0) stream_close(s);
         break;
     case SK_WS: {
         ByteBuf out; buf_init(&out);
@@ -912,9 +943,12 @@ static void stream_data(Stream *s, const uint8_t *data, size_t len) {
             stream_close(s);
             break;
         }
-        if (out.len) {
-            if (s->ws_handshaked) q_push(&s->to_target, out.data, out.len);
-            else q_push(&s->plain, out.data, out.len);
+        if (out.len &&
+            q_push(s->ws_handshaked ? &s->to_target : &s->plain,
+                   out.data, out.len) != 0) {
+            buf_free(&out);
+            stream_close(s);
+            break;
         }
         buf_free(&out);
         int closed = 0;
@@ -946,13 +980,18 @@ static void stream_data(Stream *s, const uint8_t *data, size_t len) {
             reject(s, 503);
             break;
         }
+        if (q_push(&s->in, data, len) != 0) {
+            s->post_rejected = 1;
+            reject(s, 503); /* guard released at stream_free */
+            break;
+        }
         s->post_len += len;
-        q_push(&s->in, data, len);
         break;
     }
     case SK_FORWARD:
-        q_push(&s->to_target, data, len);
-        if (q_len(&s->to_target) > (8u << 20)) stream_close(s);
+        if (q_push(&s->to_target, data, len) != 0 ||
+            q_len(&s->to_target) > (8u << 20))
+            stream_close(s);
         break;
     default:
         break;
@@ -963,7 +1002,7 @@ static void stream_end_input(Stream *s) {
     s->input_ended = 1;
     switch (s->kind) {
     case SK_CONFIG: {
-        q_push(&s->in, "", 1);
+        if (q_push(&s->in, "", 1) != 0) { stream_close(s); break; }
         fprintf(stderr, "configuration update: %s\n", (char *)q_data(&s->in));
         long version = 0;
         const char *p = strstr((char *)q_data(&s->in), "\"version\"");
@@ -1005,6 +1044,7 @@ static void stream_end_input(Stream *s) {
         pkt.seq = seq;
         pkt.len = q_len(&s->in);
         pkt.data = malloc(pkt.len ? pkt.len : 1);
+        if (!pkt.data) { reject(s, 503); break; }
         if (pkt.len) memcpy(pkt.data, q_data(&s->in), pkt.len);
         pkt.guard = s->guard;
         guard_init(&s->guard, &g_budget); /* ownership moved */
@@ -1016,6 +1056,7 @@ static void stream_end_input(Stream *s) {
         int rc = reorder_push(&xs->reorder, pkt, &dst->b, held, &n_held);
         xsession_hold(xs, held, n_held);
         xs->last_active = now_s();
+        if (rc == -2) { reject(s, 400); break; } /* seq too far ahead */
         if (rc != 0) {
             reject(s, 200); /* packet accepted into reorder; overflow kills session below */
             xsession_close(xs);
@@ -1431,7 +1472,11 @@ static void edge_flush(Edge *e) {
         nghttp2_ssize n = nghttp2_session_mem_send(e->h2, &data);
         if (n < 0) { edge_close(e, "h2 send error", 0, 0); return; }
         if (n == 0) break;
-        q_push(&e->h2out, data, (size_t)n);
+        if (q_push(&e->h2out, data, (size_t)n) != 0) {
+            /* nghttp2 output already consumed; losing it desyncs h2 */
+            edge_close(e, "h2 out buffer oom", 0, 0);
+            return;
+        }
     }
     while (q_len(&e->h2out)) {
         int n = mbedtls_ssl_write(&e->ssl, q_data(&e->h2out), q_len(&e->h2out));
@@ -1466,7 +1511,7 @@ static void forward_origin_data(Stream *s, const uint8_t *data, size_t len) {
         stream_queue_out(s, data, len);
         return;
     }
-    q_push(&s->origin_head, data, len);
+    if (q_push(&s->origin_head, data, len) != 0) { stream_close(s); return; }
     /* find head end */
     const uint8_t *b = q_data(&s->origin_head);
     size_t bl = q_len(&s->origin_head), pos = SIZE_MAX;
