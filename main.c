@@ -206,7 +206,13 @@ static int tls_init(void) {
                                     MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT) != 0)
         return -1;
+#ifdef ARGO_C_TEST_INSECURE
+    /* test-only build (fake edge with self-signed cert); never defined
+     * in release builds */
+    mbedtls_ssl_conf_authmode(&g_ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
+#else
     mbedtls_ssl_conf_authmode(&g_ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+#endif
     mbedtls_ssl_conf_ca_chain(&g_ssl_conf, &g_ca, NULL);
     mbedtls_ssl_conf_rng(&g_ssl_conf, mbedtls_ctr_drbg_random, &g_drbg);
     mbedtls_ssl_conf_alpn_protocols(&g_ssl_conf, g_alpn);
@@ -302,6 +308,13 @@ struct Edge {
     double ping_at, ping_deadline;
     int ping_outstanding;
     double unreg_deadline;
+    /* deferred close: callbacks only mark; teardown runs in main loop
+     * after nghttp2 mem_recv/mem_send returns (tearing down inside a
+     * callback frees streams/session the caller still uses) */
+    int close_pending;
+    char close_why[192];
+    double close_delay;
+    int close_fatal;
     char local_ip[16];
     size_t local_ip_len;
     struct sockaddr_storage addr;
@@ -1036,6 +1049,7 @@ static void stream_end_input(Stream *s) {
 static int cb_begin_headers(nghttp2_session *session,
                             const nghttp2_frame *frame, void *user_data) {
     Edge *e = user_data;
+    if (e->close_pending) return 0;
     if (frame->hd.type != NGHTTP2_HEADERS ||
         frame->headers.cat != NGHTTP2_HCAT_REQUEST)
         return 0;
@@ -1073,6 +1087,7 @@ static int cb_header(nghttp2_session *session, const nghttp2_frame *frame,
 static int cb_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
                          void *user_data) {
     Edge *e = user_data;
+    if (e->close_pending) return 0;
     if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK)) {
         e->ping_outstanding = 0;
         return 0;
@@ -1096,9 +1111,10 @@ static int cb_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
 static int cb_data_chunk(nghttp2_session *session, uint8_t flags,
                          int32_t stream_id, const uint8_t *data, size_t len,
                          void *user_data) {
-    (void)flags; (void)user_data;
+    (void)flags;
+    Edge *e = user_data;
     Stream *s = nghttp2_session_get_stream_user_data(session, stream_id);
-    if (s) stream_data(s, data, len);
+    if (s && !e->close_pending) stream_data(s, data, len);
     nghttp2_session_consume(session, stream_id, len);
     return 0;
 }
@@ -1109,7 +1125,9 @@ static int cb_stream_close(nghttp2_session *session, int32_t stream_id,
     if (s) {
         if (s->kind == SK_CONTROL && !g_shutdown)
             edge_close(s->edge, "control stream closed", 0, 0);
-        stream_free(s);
+        /* if a close is pending, teardown frees every stream exactly
+         * once; freeing here too was the double-free */
+        if (!s->edge->close_pending) stream_free(s);
     }
     return 0;
 }
@@ -1250,6 +1268,7 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
 }
 
 static void edge_teardown(Edge *e) {
+    e->close_pending = 0;
     if (e->h2) {
         /* free streams first: session delete fires no close callbacks */
         while (e->streams) stream_free(e->streams);
@@ -1268,11 +1287,28 @@ static void edge_teardown(Edge *e) {
     e->ping_outstanding = 0;
 }
 
+/* Mark the edge for closing. Safe to call from nghttp2 callbacks:
+ * actual teardown is deferred to process_close_pending() in the main
+ * loop, after mem_recv/mem_send have returned. */
 static void edge_close(Edge *e, const char *why, double min_delay, int fatal) {
-    if (e->state == ES_BACKOFF || e->state == ES_FATAL || e->state == ES_DONE)
+    if (e->state == ES_FATAL || e->state == ES_DONE) return;
+    if (e->close_pending) {
+        if (fatal) e->close_fatal = 1;
         return;
+    }
+    e->close_pending = 1;
+    snprintf(e->close_why, sizeof e->close_why, "%s", why);
+    e->close_delay = min_delay;
+    e->close_fatal = fatal;
+}
+
+static void edge_close_now(Edge *e) {
+    char why[192];
+    snprintf(why, sizeof why, "%s", e->close_why);
+    double min_delay = e->close_delay;
+    int fatal = e->close_fatal;
     int was_registered = e->registered;
-    edge_teardown(e);
+    edge_teardown(e); /* clears close_pending */
     if (g_shutdown) { e->state = ES_DONE; return; }
     if (fatal) {
         fprintf(stderr, "[conn %d] fatal, stopping this connection: %s\n",
@@ -1290,6 +1326,13 @@ static void edge_close(Edge *e, const char *why, double min_delay, int fatal) {
     e->next_edge += (size_t)g_args.ha;
     e->retry_at = now_s() + delay;
     e->state = ES_BACKOFF;
+}
+
+/* Run deferred teardowns. Only call from the main loop, never from an
+ * nghttp2 callback. */
+static void process_close_pending(void) {
+    for (int i = 0; i < g_n_edges; i++)
+        if (g_edges[i].close_pending) edge_close_now(&g_edges[i]);
 }
 
 static void edge_start(Edge *e) {
@@ -1382,7 +1425,7 @@ static void edge_h2_begin(Edge *e) {
 
 /* nghttp2 output -> TLS; TLS input -> nghttp2 */
 static void edge_flush(Edge *e) {
-    if (!e->h2) return;
+    if (!e->h2 || e->close_pending) return;
     for (;;) {
         const uint8_t *data = NULL;
         nghttp2_ssize n = nghttp2_session_mem_send(e->h2, &data);
@@ -1406,6 +1449,7 @@ static void edge_read(Edge *e) {
         if (n > 0) {
             nghttp2_ssize consumed = nghttp2_session_mem_recv(e->h2, buf, (size_t)n);
             if (consumed < 0) { edge_close(e, "h2 recv error", 0, 0); return; }
+            if (e->close_pending) return;
             if (e->state != ES_H2 && e->state != ES_UNREG) return;
             continue;
         }
@@ -1634,11 +1678,13 @@ typedef struct {
 static int run_loop(void) {
     int shutdown_started = 0;
     for (;;) {
+        process_close_pending();
         if (g_shutdown && !shutdown_started) {
             shutdown_started = 1;
             begin_shutdown();
         }
         run_timers();
+        process_close_pending();
         /* exit conditions */
         int alive = 0, fatal = 0;
         for (int i = 0; i < g_n_edges; i++) {
@@ -1765,11 +1811,13 @@ static int run_loop(void) {
         }
         free(pfds);
         free(tags);
+        process_close_pending();
         /* flush any queued h2 output (timers, target reads, pings) */
         for (int i = 0; i < g_n_edges; i++) {
             Edge *e = &g_edges[i];
             if (e->state == ES_H2 || e->state == ES_UNREG) edge_flush(e);
         }
+        process_close_pending();
 #undef ADD_PFD
     }
 }

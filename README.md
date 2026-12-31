@@ -6,7 +6,12 @@
 完整客户端：网络层在 `main.c`（单线程 poll 事件循环 + mbedTLS + nghttp2，
 HTTP/2 服务端角色反转、HA 多连接、重连退避、SIGTERM 注销、内置 VLESS
 WS/XHTTP packet-up + 16MB 全局上传预算），功能对齐 argo-rust v1.5。
-静态 musl 二进制 amd64 约 587KB / arm64 约 670KB，hk01 空闲 RSS 约 512KB。
+静态 musl 二进制 amd64 约 687KB / arm64 约 670KB，hk01 空闲 RSS 约 512KB。
+
+v1.1：修复连接关闭时回调内同步 teardown 的 UAF/double-free——edge_close
+改为只标记 close_pending，主循环在 nghttp2 mem_recv/mem_send 返回后统一
+teardown；假边缘 ASan 复现 RST 控制流 / 控制流坏 DATA / END_STREAM /
+GOAWAY 四条路径，修复后全部干净并自动重连。
 
 ## 模块
 
@@ -26,7 +31,7 @@ WS/XHTTP packet-up + 16MB 全局上传预算），功能对齐 argo-rust v1.5。
 
 ## 验证结果
 
-- `make test`：118 项检查全部通过，测试向量与 Rust 单元测试一致
+- `make test`：122 项检查全部通过，测试向量与 Rust 单元测试一致
   （RFC 6455 accept 向量、RFC 6455 masking 示例、DNS 合成应答包等）
 - 差异测试：`dump` 与 Rust 原实现对同一固定输入输出的
   bootstrap / register / unregister / finish 四条消息**逐字节相同**

@@ -9,7 +9,7 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
-curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-c/main/bin/argo-c-$ARCH" -o /usr/local/bin/argo-c.new
+curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-c/v1.1/bin/argo-c-$ARCH" -o /usr/local/bin/argo-c.new
 chmod +x /usr/local/bin/argo-c.new
 mv /usr/local/bin/argo-c.new /usr/local/bin/argo-c
 umask 077
