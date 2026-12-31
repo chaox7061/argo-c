@@ -9,7 +9,9 @@ void guard_init(UploadGuard *g, UploadBudget *b) {
 }
 
 int guard_grow(UploadGuard *g, size_t n) {
-    if (n > g->budget->limit || g->budget->used > g->budget->limit - n)
+    if (!g || !g->budget || n > SIZE_MAX - g->bytes ||
+        n > g->budget->limit ||
+        g->budget->used > g->budget->limit - n)
         return 0;
     g->budget->used += n;
     g->bytes += n;
@@ -65,8 +67,10 @@ int xhttp_parse_seq(const char *s, uint64_t *out) {
 
 int reorder_push(Reorder *r, Packet p, ByteBuf *out,
                  UploadGuard *held, size_t *n_held) {
-    if (p.seq > r->next && p.seq - r->next > XHTTP_MAX_PENDING) {
-        /* seq too far ahead: session can never catch up in order */
+    if (p.seq == UINT64_MAX ||
+        (p.seq > r->next && p.seq - r->next > XHTTP_MAX_PENDING)) {
+        /* seq too far ahead (or would wrap next++): session can never
+         * catch up in order */
         free(p.data);
         guard_release(&p.guard);
         return -2; /* caller rejects this POST only, session survives */
@@ -74,13 +78,24 @@ int reorder_push(Reorder *r, Packet p, ByteBuf *out,
     if (p.seq >= r->next) {
         size_t existing = find_pending(r, p.seq);
         if (existing != SIZE_MAX) {
-            /* duplicate pending seq: replace, releasing the old packet */
-            free(r->pending[existing].data);
-            guard_release(&r->pending[existing].guard);
-            r->pending[existing] = p;
+            /* duplicate pending seq: first copy wins, a retransmit must
+             * not rewrite bytes already accepted */
+            free(p.data);
+            guard_release(&p.guard);
+        } else if (r->pending_len >= XHTTP_MAX_PENDING &&
+                   p.seq != r->next) {
+            /* out-of-order window full: reject this POST only; the
+             * expected next packet can still enter and drain it */
+            free(p.data);
+            guard_release(&p.guard);
+            return -2;
         } else {
             if (r->pending_len == r->pending_cap) {
                 size_t ncap = r->pending_cap ? r->pending_cap * 2 : 8;
+                if (ncap > XHTTP_MAX_PENDING + 1u)
+                    ncap = XHTTP_MAX_PENDING + 1u;
+                if (ncap < r->pending_len + 1)
+                    ncap = r->pending_len + 1;
                 Packet *np = realloc(r->pending, ncap * sizeof(Packet));
                 if (!np) {
                     /* keep old array; drop the incoming packet cleanly */

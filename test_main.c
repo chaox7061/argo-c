@@ -471,6 +471,61 @@ static void test_xhttp_seq_distance(void) {
     buf_free(&out);
 }
 
+static void test_xhttp_duplicate_pending_first_wins(void) {
+    UploadBudget budget = {0, 1024};
+    Reorder r;
+    reorder_init(&r);
+    ByteBuf out;
+    buf_init(&out);
+    UploadGuard held[64];
+    size_t nh = 0;
+    CHECK(reorder_push(&r, make_packet(&budget, 1, (const uint8_t *)"b", 1),
+                       &out, held, &nh) == 0);
+    /* duplicate pending seq with different bytes: first copy wins */
+    CHECK(reorder_push(&r, make_packet(&budget, 1, (const uint8_t *)"XX", 2),
+                       &out, held, &nh) == 0);
+    CHECK(budget.used == 1); /* duplicate guard released */
+    CHECK(reorder_push(&r, make_packet(&budget, 0, (const uint8_t *)"a", 1),
+                       &out, held, &nh) == 0);
+    CHECK(out.len == 2 && memcmp(out.data, "ab", 2) == 0);
+    for (size_t i = 0; i < nh; i++) guard_release(&held[i]);
+    CHECK(budget.used == 0);
+    reorder_free(&r);
+    buf_free(&out);
+}
+
+static void test_xhttp_pending_full_next_drains(void) {
+    UploadBudget budget = {0, 100000};
+    Reorder r;
+    reorder_init(&r);
+    ByteBuf out;
+    buf_init(&out);
+    UploadGuard held[64];
+    size_t nh = 0;
+    for (uint64_t i = 1; i <= XHTTP_MAX_PENDING; i++)
+        CHECK(reorder_push(&r, make_packet(&budget, i,
+                                           (const uint8_t *)"x", 1),
+                           &out, held, &nh) == 0);
+    /* window full: another future packet is rejected, session survives */
+    CHECK(reorder_push(&r, make_packet(&budget, XHTTP_MAX_PENDING,
+                                       (const uint8_t *)"y", 1),
+                       &out, held, &nh) == 0); /* duplicate: dropped */
+    CHECK(reorder_push(&r, make_packet(&budget, 0, (const uint8_t *)"a", 1),
+                       &out, held, &nh) == 0); /* next drains all */
+    CHECK(out.len == XHTTP_MAX_PENDING + 1);
+    CHECK(r.pending_len == 0);
+    for (size_t i = 0; i < nh; i++) guard_release(&held[i]);
+    CHECK(budget.used == 0);
+    /* UINT64_MAX rejected even when next is close (no next++ wrap) */
+    r.next = UINT64_MAX - 1;
+    CHECK(reorder_push(&r, make_packet(&budget, UINT64_MAX,
+                                       (const uint8_t *)"z", 1),
+                       &out, held, &nh) == -2);
+    CHECK(budget.used == 0);
+    reorder_free(&r);
+    buf_free(&out);
+}
+
 static void test_xhttp_held_coalesce(void) {
     /* Drain >64 packets at once: budget must stay fully held until the
      * caller releases, not drop to the 64-entry held capacity. */
@@ -531,6 +586,8 @@ int main(void) {
     test_xhttp_path();
     test_xhttp_parse_seq();
     test_xhttp_seq_distance();
+    test_xhttp_duplicate_pending_first_wins();
+    test_xhttp_pending_full_next_drains();
     test_xhttp_held_coalesce();
     printf("checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;

@@ -18,6 +18,10 @@ v1.2：XHTTP 上传预算 held 守卫合并（排空 >64 包不再少算）、se
 返回值全检查（OOM 关流/关会话/关连接，不再静默丢数据）、IP 字面量
 目标跳过 getaddrinfo（域名仍同步解析）。
 
+v1.3：借鉴外部审计版——XHTTP 重复 pending seq 首包优先（重传不得改写
+已接受字节）、pending 窗口满前置拒绝（只拒该 POST、next 仍可排空）、
+seq=UINT64_MAX 拒绝防 next++ 回绕、guard_grow 空指针/溢出检查。
+
 ## 模块
 
 | 文件 | 对应 Rust 模块 | 内容 |
