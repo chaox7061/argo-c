@@ -1,15 +1,16 @@
 #!/bin/sh
-# argo-c one-click install: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH>
+# argo-c one-click install: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH> [HOSTNAME]
 set -eu
-TOKEN=${1:?usage: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH>}
-UUID=${2:?usage: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH>}
-WSPATH=${3:?usage: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH>}
+TOKEN=${1:?usage: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH> [HOSTNAME]}
+UUID=${2:?usage: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH> [HOSTNAME]}
+WSPATH=${3:?usage: sh argo-c.sh <TUNNEL_TOKEN> <UUID> <WS_PATH> [HOSTNAME]}
+HOSTNAME=${4:-}
 case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
-curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-c/v1.4/bin/argo-c-$ARCH" -o /usr/local/bin/argo-c.new
+curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-c/v1.5/bin/argo-c-$ARCH" -o /usr/local/bin/argo-c.new
 chmod +x /usr/local/bin/argo-c.new
 mv /usr/local/bin/argo-c.new /usr/local/bin/argo-c
 umask 077
@@ -54,3 +55,13 @@ else
   exit 1
 fi
 echo "argo-c installed"
+# URL-encode path (/ -> %2F, ? -> %3F, = -> %3D)
+ENCPATH=$(printf '%s' "$WSPATH" | sed 's|/|%2F|g')
+if [ -n "$HOSTNAME" ]; then
+  echo "WS:    vless://$UUID@$HOSTNAME:443?encryption=none&security=tls&sni=$HOSTNAME&alpn=http%2F1.1&type=ws&host=$HOSTNAME&path=${ENCPATH}%3Fed%3D2048#CF-WS-ArgoC-v1.5"
+  echo "XHTTP: vless://$UUID@$HOSTNAME:443?encryption=none&security=tls&sni=$HOSTNAME&alpn=h2&type=xhttp&host=$HOSTNAME&path=$ENCPATH&mode=packet-up#CF-XHTTP-ArgoC-v1.5"
+else
+  echo "WS:    vless://$UUID@<HOSTNAME>:443?encryption=none&security=tls&sni=<HOSTNAME>&alpn=http%2F1.1&type=ws&host=<HOSTNAME>&path=${ENCPATH}%3Fed%3D2048#CF-WS-ArgoC-v1.5"
+  echo "XHTTP: vless://$UUID@<HOSTNAME>:443?encryption=none&security=tls&sni=<HOSTNAME>&alpn=h2&type=xhttp&host=<HOSTNAME>&path=$ENCPATH&mode=packet-up#CF-XHTTP-ArgoC-v1.5"
+  echo "(replace <HOSTNAME> with your tunnel public hostname)"
+fi
