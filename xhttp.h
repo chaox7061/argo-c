@@ -25,6 +25,7 @@ typedef struct {
 void guard_init(UploadGuard *g, UploadBudget *b);
 int guard_grow(UploadGuard *g, size_t n);
 void guard_release(UploadGuard *g); /* Drop equivalent */
+void guard_release_n(UploadGuard *g, size_t n); /* release up to n bytes */
 
 typedef struct {
     uint64_t seq;

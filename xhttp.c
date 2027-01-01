@@ -25,6 +25,12 @@ void guard_release(UploadGuard *g) {
     }
 }
 
+void guard_release_n(UploadGuard *g, size_t n) {
+    if (n > g->bytes) n = g->bytes;
+    g->budget->used -= n;
+    g->bytes -= n;
+}
+
 void reorder_init(Reorder *r) {
     r->next = 0;
     r->pending = NULL;

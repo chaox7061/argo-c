@@ -831,11 +831,9 @@ static void dispatch(Stream *s) {
         }
         s->target_fd = fd;
         s->target_connecting = 1;
-        /* build HTTP/1.1 head */
+        /* build HTTP/1.1 head: append dynamically, a fixed line
+         * buffer truncates long Cookie/UA and loses the CRLF */
         ByteBuf head; buf_init(&head);
-        char line[1200];
-        const char *fwd_path = path;
-        char path_owned[1200];
         int has_proto = 0, has_conn = 0, has_upg = 0, has_ver = 0, has_host = 0;
         for (size_t i = 0; i < s->n_headers; i++) {
             const char *n = s->headers[i].name;
@@ -845,30 +843,24 @@ static void dispatch(Stream *s) {
             if (!strcasecmp(n, "sec-websocket-version")) has_ver = 1;
             if (!strcasecmp(n, "host")) has_host = 1;
         }
-        if (is_ws && has_proto && !strstr(path, "ed=")) {
-            snprintf(path_owned, sizeof path_owned, "%s%sed=2048", path,
-                     strchr(path, '?') ? "&" : "?");
-            fwd_path = path_owned;
+#define CAT(str) (buf_append(&head, (const uint8_t *)(str), strlen(str)) == 0)
+        int ok = CAT(s->method ? s->method : "GET") && CAT(" ") && CAT(path);
+        if (ok && is_ws && has_proto && !strstr(path, "ed="))
+            ok = CAT(strchr(path, '?') ? "&ed=2048" : "?ed=2048");
+        ok = ok && CAT(" HTTP/1.1\r\n");
+        for (size_t i = 0; ok && i < s->n_headers; i++)
+            ok = CAT(s->headers[i].name) && CAT(": ") &&
+                 CAT(s->headers[i].value) && CAT("\r\n");
+        if (ok && !has_host && s->authority)
+            ok = CAT("Host: ") && CAT(s->authority) && CAT("\r\n");
+        if (ok && is_ws) {
+            if (!has_conn) ok = CAT("Connection: Upgrade\r\n");
+            if (ok && !has_upg) ok = CAT("Upgrade: websocket\r\n");
+            if (ok && !has_ver) ok = CAT("Sec-WebSocket-Version: 13\r\n");
         }
-        snprintf(line, sizeof line, "%s %s HTTP/1.1\r\n",
-                 s->method ? s->method : "GET", fwd_path);
-        buf_append(&head, (const uint8_t *)line, strlen(line));
-        for (size_t i = 0; i < s->n_headers; i++) {
-            snprintf(line, sizeof line, "%s: %s\r\n", s->headers[i].name,
-                     s->headers[i].value);
-            buf_append(&head, (const uint8_t *)line, strlen(line));
-        }
-        if (!has_host && s->authority) {
-            snprintf(line, sizeof line, "Host: %s\r\n", s->authority);
-            buf_append(&head, (const uint8_t *)line, strlen(line));
-        }
-        if (is_ws) {
-            if (!has_conn) buf_append(&head, (const uint8_t *)"Connection: Upgrade\r\n", 21);
-            if (!has_upg) buf_append(&head, (const uint8_t *)"Upgrade: websocket\r\n", 20);
-            if (!has_ver) buf_append(&head, (const uint8_t *)"Sec-WebSocket-Version: 13\r\n", 27);
-        }
-        buf_append(&head, (const uint8_t *)"\r\n", 2);
-        int head_ok = q_push(&s->to_target, head.data, head.len) == 0;
+        ok = ok && CAT("\r\n");
+#undef CAT
+        int head_ok = ok && q_push(&s->to_target, head.data, head.len) == 0;
         buf_free(&head);
         if (!head_ok) stream_close(s);
         return;
@@ -1667,6 +1659,12 @@ static void xsession_target_writable(XSession *xs) {
                          q_len(&xs->to_target), MSG_NOSIGNAL);
         if (n > 0) {
             q_consume(&xs->to_target, (size_t)n);
+            /* release budget as bytes leave, not only when the queue
+             * fully drains: a slow target with a never-empty queue
+             * would otherwise pin the whole 16MB budget forever.
+             * held may exceed sent by the VLESS header length; the
+             * remainder is released on drain/close. */
+            guard_release_n(&xs->held, (size_t)n);
             xs->last_active = now_s();
             continue;
         }
@@ -1748,6 +1746,10 @@ static void begin_shutdown(void) {
             stream_out_eof(e->control);
             e->state = ES_UNREG;
             e->unreg_deadline = now_s() + 1.5;
+            /* push the unregister onto the wire now: it sits in
+             * control->out until nghttp2 pulls it via edge_flush,
+             * and the exit check below must not return before that */
+            edge_flush(e);
         } else if (e->state != ES_FATAL) {
             edge_teardown(e);
             e->state = ES_DONE;
@@ -1781,11 +1783,15 @@ static int run_loop(void) {
         }
         if (shutdown_started) {
             int pending = 0;
-            for (int i = 0; i < g_n_edges; i++)
-                if (g_edges[i].state == ES_UNREG &&
-                    now_s() < g_edges[i].unreg_deadline &&
-                    q_len(&g_edges[i].h2out) > 0)
+            for (int i = 0; i < g_n_edges; i++) {
+                Edge *e = &g_edges[i];
+                if (e->state == ES_UNREG &&
+                    now_s() < e->unreg_deadline &&
+                    (q_len(&e->h2out) > 0 ||
+                     (e->control && q_len(&e->control->out) > 0) ||
+                     (e->h2 && nghttp2_session_want_write(e->h2))))
                     pending = 1;
+            }
             if (!pending) return 0;
         } else if (!alive && fatal == g_n_edges) {
             return 1;

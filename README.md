@@ -29,6 +29,14 @@ v1.4：借鉴外部审计版——mbedTLS ssl_write WANT_* 后同长度重试
 路径泄漏修复、psa_crypto_init（TLS 1.3）、边缘地址连续失败后重新
 发现、安装脚本 systemctl 升级重启。
 
+v1.5：安装脚本可选第 4 参数 HOSTNAME，打印 WS/XHTTP 节点链接。
+
+v1.6：外部审计三项修复——退出注销先 flush 再等（此前消息留在
+control 队列里、退出判断只看 h2out，注销发不出去）；XHTTP 上传
+预算按每次 send 字节数释放（此前队列不完全排空就不释放，慢目标
+持续上传会耗尽 16MB 预算、之后所有会话 503）；--forward 请求头
+动态拼接（此前固定 1200 字节行缓冲截断长 Cookie 并丢 CRLF）。
+
 ## 模块
 
 | 文件 | 对应 Rust 模块 | 内容 |

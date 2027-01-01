@@ -421,6 +421,16 @@ static void test_xhttp_budget_cap_and_release(void) {
     CHECK(guard_grow(&b, 60));
     guard_release(&b);
     CHECK(budget.used == 0);
+    /* partial release as bytes are sent (v1.6): budget frees up
+     * without waiting for the queue to drain completely */
+    CHECK(guard_grow(&a, 100));
+    guard_release_n(&a, 30);
+    CHECK(budget.used == 70 && a.bytes == 70);
+    CHECK(guard_grow(&b, 30));
+    guard_release_n(&a, 1000); /* clamped to held bytes */
+    CHECK(budget.used == 30 && a.bytes == 0);
+    guard_release(&b);
+    CHECK(budget.used == 0);
 }
 
 static void test_xhttp_path(void) {
